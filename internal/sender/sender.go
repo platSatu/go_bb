@@ -229,13 +229,21 @@ type skipErr struct{ error }
 
 func (s *Sender) deliver(ctx context.Context, cli *whatsmeow.Client, dev *store.Device, item *store.Outbox) error {
 	blast := item.Priority >= store.PriorityBlast
-	jid, err := s.resolve(ctx, cli, item.ChatJID)
+	jid, pn, err := s.resolve(ctx, cli, item.ChatJID)
 	if err != nil {
 		return skipErr{err}
 	}
-	if blast && jid.Server == types.DefaultUserServer {
+	// WhatsApp bisa mengalamatkan kontak dengan @lid walau yang dituju nomor HP. Pasangannya dicatat supaya balasan
+	// dari @lid itu dikenali sebagai nomor yang sama, dan pesan ini disimpan di chat nomor HP: satu kontak = satu chat.
+	if jid.Server == types.HiddenUserServer && pn.Server == types.DefaultUserServer {
+		if err := cli.Store.LIDs.PutLIDMapping(ctx, jid, pn); err != nil {
+			log.Printf("[sender] gagal mencatat pasangan %s <-> %s: %v", jid, pn, err)
+		}
+	}
+	chatJID := message.Normalize(ctx, cli, jid, pn)
+	if blast && chatJID.Server == types.DefaultUserServer {
 		var n int64
-		s.db.Table("wa_optouts").Where("branch_id = ? AND phone = ?", item.BranchID, jid.User).Count(&n)
+		s.db.Table("wa_optouts").Where("branch_id = ? AND phone = ?", item.BranchID, chatJID.User).Count(&n)
 		if n > 0 {
 			return skipErr{errOptOut}
 		}
@@ -276,28 +284,35 @@ func (s *Sender) deliver(ctx context.Context, cli *whatsmeow.Client, dev *store.
 	if item.ClientRef != nil {
 		ref = *item.ClientRef
 	}
-	if s.inbox.SaveOutgoing(&msg, jid, previewOf(built.kind, item), ref) {
+	if s.inbox.SaveOutgoing(&msg, chatJID, previewOf(built.kind, item), ref) {
 		item.MessageID = &msg.ID
 	}
 	return nil
 }
 
-func (s *Sender) resolve(ctx context.Context, cli *whatsmeow.Client, target string) (types.JID, error) {
+// resolve mengembalikan JID tujuan kirim, plus nomor HP-nya (pn) bila tujuannya berupa nomor. Hasil cek nomor dari
+// WhatsApp bisa berupa @lid; pn tetap nomor HP supaya pesan tercatat di chat nomor HP. Tujuan berupa JID: pn kosong.
+func (s *Sender) resolve(ctx context.Context, cli *whatsmeow.Client, target string) (types.JID, types.JID, error) {
 	if digitsRe.MatchString(target) {
 		res, err := cli.IsOnWhatsApp(ctx, []string{"+" + target})
 		if err != nil {
-			return types.JID{}, errBadTarget
+			return types.JID{}, types.JID{}, errBadTarget
 		}
 		if len(res) == 0 || !res[0].IsIn {
-			return types.JID{}, errNotOnWA
+			return types.JID{}, types.JID{}, errNotOnWA
 		}
-		return res[0].JID.ToNonAD(), nil
+		jid := res[0].JID.ToNonAD()
+		pn := types.NewJID(target, types.DefaultUserServer)
+		if jid.Server == types.DefaultUserServer {
+			pn = jid
+		}
+		return jid, pn, nil
 	}
 	jid, err := types.ParseJID(target)
 	if err != nil || (jid.Server != types.DefaultUserServer && jid.Server != types.GroupServer && jid.Server != types.HiddenUserServer) {
-		return types.JID{}, errBadTarget
+		return types.JID{}, types.JID{}, errBadTarget
 	}
-	return jid.ToNonAD(), nil
+	return jid.ToNonAD(), types.EmptyJID, nil
 }
 
 func (s *Sender) finish(item *store.Outbox, err error) {
